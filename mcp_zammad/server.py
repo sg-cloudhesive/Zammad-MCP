@@ -83,6 +83,7 @@ from .models import (
     UserCreate,
 )
 from .resilience import CircuitOpenError, RetryExhaustedError
+from .ticket_context import TicketContextMiddleware, TicketContextSettings
 from .tool_params import flat_params
 from .webhooks import WebhookHandler
 
@@ -1506,6 +1507,10 @@ class ZammadMCPServer:
         self.mcp = FastMCP("zammad_mcp", lifespan=self._create_lifespan(), auth=auth_provider)
         if self.audit.enabled:
             self.mcp.add_middleware(AuditMiddleware(self.audit))
+        ticket_context = TicketContextSettings.from_env()
+        if ticket_context.enabled:
+            logger.info("Ticket context enrichment enabled for %s", ticket_context.log_host())
+            self.mcp.add_middleware(TicketContextMiddleware(ticket_context))
         self._setup_tools()
         self._setup_resources()
         self._setup_prompts()
