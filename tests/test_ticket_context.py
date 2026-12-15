@@ -12,7 +12,7 @@ import httpx
 import mcp.types as mt
 import pytest
 from fastmcp.server.middleware import MiddlewareContext
-from fastmcp.tools.tool import ToolResult
+from fastmcp.tools import ToolResult
 
 from mcp_zammad.server import ZammadMCPServer
 from mcp_zammad.ticket_context import TicketContextMiddleware, TicketContextSettings

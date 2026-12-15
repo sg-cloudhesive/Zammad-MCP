@@ -14,11 +14,17 @@ import httpx
 import mcp.types as mt
 from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
-from fastmcp.tools.tool import ToolResult
-
-from .oauth_settings import env_flag_enabled
+from fastmcp.tools import ToolResult
 
 logger = logging.getLogger(__name__)
+
+_TRUTHY = {"1", "true", "yes", "on"}
+
+
+def env_flag_enabled(name: str, environ: Mapping[str, str]) -> bool:
+    """Return True when an environment variable is one of 1, true, yes, or on."""
+    return environ.get(name, "").strip().lower() in _TRUTHY
+
 
 _CONTEXT_PREFIX = "Customer context (agent portal):\n"
 _TRUNCATION_SUFFIX = "\n[context truncated]"
