@@ -1,7 +1,6 @@
 """Zammad MCP Server implementation."""
 
 import base64
-import hashlib
 import html
 import json
 import logging
@@ -19,6 +18,7 @@ from typing import Any, NoReturn, Protocol, TextIO, TypeVar
 import requests  # type: ignore[import-untyped]
 from dotenv import load_dotenv
 from fastmcp import FastMCP
+from fastmcp.server.dependencies import get_access_token
 from mcp.types import ToolAnnotations
 from pydantic import ValidationError
 from starlette.requests import Request
@@ -26,8 +26,10 @@ from starlette.responses import JSONResponse
 
 from .audit import AuditConfig, AuditLogger, error_details
 from .audit_middleware import AuditMiddleware
+from .auth_config import AuthConfig
 from .client import ZammadClient
-from .events import EventStore, ListEventsParams, ListEventsResult
+from .config import TransportType
+from .events import EventStore, ListEventsParams, ListEventsResult, WebhookEvent
 from .logging_config import configure_logging
 from .models import (
     Article,
@@ -80,7 +82,6 @@ from .models import (
     UserBrief,
     UserCreate,
 )
-from .oauth_settings import OAuthSettings
 from .resilience import CircuitOpenError, RetryExhaustedError
 from .ticket_context import TicketContextMiddleware, TicketContextSettings
 from .tool_params import flat_params
@@ -130,10 +131,10 @@ MAX_EXPORT_ERRORS_LOGGED = 100  # Maximum number of per-ticket errors to log dur
 def _read_only_annotations(title: str) -> ToolAnnotations:
     """Create read-only tool annotations with title."""
     return ToolAnnotations(
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=True,
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=True,
         title=title,
     )
 
@@ -141,10 +142,10 @@ def _read_only_annotations(title: str) -> ToolAnnotations:
 def _write_annotations(title: str) -> ToolAnnotations:
     """Create write tool annotations with title."""
     return ToolAnnotations(
-        readOnlyHint=False,
-        destructiveHint=False,
-        idempotentHint=False,
-        openWorldHint=True,
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=True,
         title=title,
     )
 
@@ -152,10 +153,10 @@ def _write_annotations(title: str) -> ToolAnnotations:
 def _destructive_write_annotations(title: str) -> ToolAnnotations:
     """Create destructive write tool annotations with title."""
     return ToolAnnotations(
-        readOnlyHint=False,
-        destructiveHint=True,
-        idempotentHint=False,
-        openWorldHint=True,
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=True,
         title=title,
     )
 
@@ -163,10 +164,10 @@ def _destructive_write_annotations(title: str) -> ToolAnnotations:
 def _idempotent_write_annotations(title: str) -> ToolAnnotations:
     """Create idempotent write tool annotations with title."""
     return ToolAnnotations(
-        readOnlyHint=False,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=True,
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=True,
         title=title,
     )
 
@@ -1459,16 +1460,6 @@ def _format_queue_state(state: str, state_tickets: list[dict[str, Any]]) -> list
     return lines
 
 
-_OAUTH_CLIENT_CACHE_LIMIT = 32
-
-
-def _remember_oauth_client(clients: dict[str, ZammadClient], key: str, client: ZammadClient) -> None:
-    """Store a per-user client, dropping the oldest entry when the cache is full."""
-    if len(clients) >= _OAUTH_CLIENT_CACHE_LIMIT:
-        clients.pop(next(iter(clients)))
-    clients[key] = client
-
-
 class ZammadMCPServer:
     """Zammad MCP Server with proper client lifecycle management."""
 
@@ -1494,23 +1485,26 @@ class ZammadMCPServer:
             logger.warning("ZammadMCPServer(host=..., port=...) is deprecated; pass host/port to mcp.run(...) instead.")
         self.client: ZammadClient | None = None
         self._connected_user_id: int | str | None = None
-        # Load .env before reading audit settings so .env-sourced audit config takes effect.
+        # Load .env early so audit settings and AuthConfig.from_env() see .env-sourced variables.
         self._bootstrap_env()
-        self.oauth_settings = OAuthSettings.from_env()
         self.audit = audit_logger or AuditLogger(AuditConfig.from_env(os.environ))
         self.event_store = event_store if event_store is not None else EventStore()
-        # Create FastMCP with lifespan configured. OAuth is attached only when
-        # ZAMMAD_MCP_OAUTH is enabled; otherwise the static credential path is unchanged.
-        auth = None
-        if self.oauth_settings.enabled:
-            self.oauth_settings.validate()
-            from .oauth import build_zammad_oauth_proxy  # noqa: PLC0415
 
-            auth = build_zammad_oauth_proxy(self.oauth_settings)
-        mcp_kwargs: dict[str, Any] = {"lifespan": self._create_lifespan()}
-        if auth is not None:
-            mcp_kwargs["auth"] = auth
-        self.mcp = FastMCP("zammad_mcp", **mcp_kwargs)
+        # Configure authentication from environment. OAuth needs the HTTP transport;
+        # stdio has no inbound request layer, so it keeps the static Zammad credentials.
+        self.auth_config = AuthConfig.from_env()
+        transport = os.getenv("MCP_TRANSPORT", TransportType.STDIO.value).lower()
+        if self.auth_config.enabled and transport != TransportType.HTTP.value:
+            logger.warning(
+                "MCP_AUTH_* variables are set but MCP_TRANSPORT is %r. OAuth requires MCP_TRANSPORT=http; "
+                "ignoring the OAuth settings and using the static Zammad credentials.",
+                transport,
+            )
+            self.auth_config = AuthConfig()
+        auth_provider = self.auth_config.create_auth_provider()
+
+        # Create FastMCP with lifespan and optional auth configured
+        self.mcp = FastMCP("zammad_mcp", lifespan=self._create_lifespan(), auth=auth_provider)
         if self.audit.enabled:
             self.mcp.add_middleware(AuditMiddleware(self.audit))
         ticket_context = TicketContextSettings.from_env()
@@ -1521,6 +1515,21 @@ class ZammadMCPServer:
         self._setup_resources()
         self._setup_prompts()
         self._setup_webhooks()
+
+    def _bootstrap_env(self) -> None:
+        """Load local environment files before client initialization."""
+        cwd_env = Path.cwd() / ".env"
+        if cwd_env.exists():
+            load_dotenv(cwd_env)
+            logger.info("Loaded environment from %s", cwd_env)
+
+        envrc_path = Path.cwd() / ".envrc"
+        if envrc_path.exists() and not os.environ.get("ZAMMAD_URL"):
+            logger.warning(
+                "Found .envrc but environment variables not loaded. Consider using direnv or creating a .env file"
+            )
+
+        load_dotenv()
 
     def _create_lifespan(self) -> Any:
         """Create the lifespan context manager for the server."""
@@ -1538,21 +1547,6 @@ class ZammadMCPServer:
 
         return lifespan
 
-    def _bootstrap_env(self) -> None:
-        """Load local environment files before client initialization."""
-        cwd_env = Path.cwd() / ".env"
-        if cwd_env.exists():
-            load_dotenv(cwd_env)
-            logger.info("Loaded environment from %s", cwd_env)
-
-        envrc_path = Path.cwd() / ".envrc"
-        if envrc_path.exists() and not os.environ.get("ZAMMAD_URL"):
-            logger.warning(
-                "Found .envrc but environment variables not loaded. Consider using direnv or creating a .env file"
-            )
-
-        load_dotenv()
-
     def _create_client(self, *, verify_connection: bool) -> ZammadClient:
         """Create a Zammad client after loading environment configuration."""
         self._bootstrap_env()
@@ -1567,83 +1561,36 @@ class ZammadMCPServer:
         return client
 
     def get_client(self) -> ZammadClient:
-        """Get the Zammad client for this call.
+        """Get the Zammad client, ensuring it's initialized.
 
-        With ZAMMAD_MCP_OAUTH enabled, the client uses the Zammad access token
-        of the user who signed in through the harness. Otherwise it uses the
-        process-wide credentials.
+        When auth is enabled, creates a per-request client using the
+        authenticated user's upstream access token.  When auth is disabled,
+        returns the shared static client with lazy initialization.
         """
-        if self.oauth_settings.enabled:
-            return self._oauth_user_client()
+        if self.auth_config.enabled:
+            return self._get_authenticated_client()
         if not self.client:
             logger.debug("Zammad client not initialized, performing lazy initialization")
             self.client = self._create_client(verify_connection=False)
         return self.client
 
-    def _oauth_user_client(self) -> ZammadClient:
-        """Build a Zammad client for the signed-in user.
-
-        The bearer token on the MCP request is the harness token. FastMCP swaps
-        it for the Zammad access token issued to that same person. Zammad then
-        applies that user's roles, groups, and permissions. The client is reused
-        for that credential so the rate limiter and circuit breaker survive
-        across tool calls.
-        """
-        return self._cached_oauth_client(self._signed_in_zammad_token())
-
-    def _signed_in_zammad_token(self) -> str:
-        """Return the Zammad access token for this request."""
-        from fastmcp.server.dependencies import get_access_token  # noqa: PLC0415
-
-        access = get_access_token()
-        token = access.token if access is not None else ""
-        if not token:
+    def _get_authenticated_client(self) -> ZammadClient:
+        """Create a ZammadClient using the current request's upstream token."""
+        access_token = get_access_token()
+        if access_token is None:
             raise RuntimeError(
-                "Zammad MCP OAuth is enabled, but this request is not signed in. "
-                "Connect from the harness so Zammad uses that user's permissions."
+                "No access token in request context. "
+                "Ensure the MCP client authenticates via the configured auth provider."
             )
-        return token
 
-    def _cached_oauth_client(self, token: str) -> ZammadClient:
-        """Return the Zammad client for this credential, creating it on first use."""
-        clients = self._oauth_client_cache()
-        key = hashlib.sha256(token.encode()).hexdigest()
-        cached = clients.get(key)
-        if cached is not None:
-            return cached
-        client = ZammadClient(
-            url=self.oauth_settings.zammad_url,
-            oauth2_token=token,
-            insecure=self.oauth_settings.insecure,
-            use_env_credentials=False,
-            audit_logger=self.audit,
-        )
-        _remember_oauth_client(clients, key, client)
-        return client
-
-    def _oauth_client_cache(self) -> dict[str, ZammadClient]:
-        """Return the per-credential client cache for this server."""
-        cache = getattr(self, "_oauth_clients", None)
-        if isinstance(cache, dict):
-            return cache
-        fresh: dict[str, ZammadClient] = {}
-        self._oauth_clients = fresh
-        return fresh
+        return ZammadClient(oauth2_token=access_token.token, audit_logger=self.audit)
 
     async def initialize(self) -> None:
         """Initialize the Zammad client on server startup."""
-        if self.oauth_settings.enabled:
-            logger.info(
-                "MCP OAuth enabled. Zammad calls use the signed-in user's token. "
-                "Static ZAMMAD_HTTP_TOKEN, ZAMMAD_OAUTH2_TOKEN, and username/password are not used."
-            )
-            self.audit.log_event(
-                "authentication",
-                "zammad_oauth_mode",
-                success=True,
-                details={"mode": "per_user_oauth"},
-            )
+        if self.auth_config.enabled:
+            logger.info("OAuth auth enabled (%s) — clients created per-request", self.auth_config.zammad_base_url)
             return
+
         try:
             self.client = self._create_client(verify_connection=True)
         except Exception as exc:
@@ -1706,15 +1653,45 @@ class ZammadMCPServer:
 
             Error Handling:
                 - Returns a validation error if limit is outside 1-100 or since is not ISO 8601
+                - With OAuth enabled, events for tickets the caller cannot read are left out,
+                  so a page can hold fewer than `limit` events; keep following `next_since`
             """
-            events = self.event_store.list(since=params.since, limit=params.limit)
+            if self.auth_config.enabled:
+                events, next_since = self._list_permitted_events(params.since, params.limit)
+            else:
+                events = self.event_store.list(since=params.since, limit=params.limit)
+                next_since = events[-1].received_at if events else None
             return ListEventsResult(
                 events=events,
                 count=len(events),
                 capacity=self.event_store.capacity,
                 retained_total=len(self.event_store),
-                next_since=events[-1].received_at if events else None,
+                next_since=next_since,
             )
+
+    def _list_permitted_events(self, since: datetime | None, limit: int) -> tuple[list[WebhookEvent], datetime | None]:
+        """Return the next page of events whose ticket the request's user may read.
+
+        The event store is shared by every user of the process, while OAuth users
+        hold different Zammad permissions. Pages whose events are all hidden are
+        skipped, so an empty result means the store holds nothing further for this
+        user and callers that stop on an empty page miss nothing. The cursor covers
+        every scanned event, hidden ones included. Each distinct ticket is checked once.
+        """
+        client = self.get_client()
+        access: dict[int, bool] = {}
+        cursor, next_since = since, None
+        while page := self.event_store.list(since=cursor, limit=limit):
+            cursor = next_since = page[-1].received_at
+            permitted = []
+            for event in page:
+                if event.ticket_id not in access:
+                    access[event.ticket_id] = client.can_access_ticket(event.ticket_id)
+                if access[event.ticket_id]:
+                    permitted.append(event)
+            if permitted:
+                return permitted, next_since
+        return [], next_since
 
     def _setup_ticket_tools(self) -> None:  # noqa: PLR0915
         """Register ticket-related tools."""
@@ -2953,8 +2930,12 @@ class ZammadMCPServer:
             return User(**user_data)
 
     def _get_cached_groups(self) -> list[Group]:
-        """Get groups visible to the current Zammad user."""
-        if self.oauth_settings.enabled:
+        """Get cached list of groups.
+
+        Zammad filters groups by the caller's permissions, so with OAuth (one identity
+        per request) the list is fetched per call instead of shared across users.
+        """
+        if self.auth_config.enabled:
             return [Group(**group) for group in self.get_client().get_groups()]
         if not hasattr(self, "_groups_cache"):
             client = self.get_client()
@@ -2963,9 +2944,7 @@ class ZammadMCPServer:
         return self._groups_cache
 
     def _get_cached_states(self) -> list[TicketState]:
-        """Get ticket states visible to the current Zammad user."""
-        if self.oauth_settings.enabled:
-            return [TicketState(**state) for state in self.get_client().get_ticket_states()]
+        """Get cached list of ticket states."""
         if not hasattr(self, "_states_cache"):
             client = self.get_client()
             states_data = client.get_ticket_states()
@@ -2973,9 +2952,7 @@ class ZammadMCPServer:
         return self._states_cache
 
     def _get_cached_priorities(self) -> list[TicketPriority]:
-        """Get ticket priorities visible to the current Zammad user."""
-        if self.oauth_settings.enabled:
-            return [TicketPriority(**priority) for priority in self.get_client().get_ticket_priorities()]
+        """Get cached list of ticket priorities."""
         if not hasattr(self, "_priorities_cache"):
             client = self.get_client()
             priorities_data = client.get_ticket_priorities()
@@ -3286,7 +3263,7 @@ class ZammadMCPServer:
         @self.mcp.tool(annotations=_read_only_annotations("List Groups"))
         @flat_params(ListParams)
         def zammad_list_groups(params: ListParams) -> str:
-            """Get the groups visible to the current Zammad account.
+            """Get complete list of all available groups (cached).
 
             List all groups instead of searching. Group names work
             in zammad_create_ticket, zammad_update_ticket, and zammad_search_tickets.
@@ -3336,7 +3313,7 @@ class ZammadMCPServer:
                   uncached call; FastMCP returns a tool error with that text
 
             Note:
-                A shared credential caches the list until restart. Per-user OAuth loads the signed-in user's groups.
+                Results are cached in memory for performance (cleared on server restart).
                 All groups are returned in a single response (no pagination needed).
                 Use group 'name' field when creating/updating tickets, not ID.
             """
@@ -3353,7 +3330,7 @@ class ZammadMCPServer:
         @self.mcp.tool(annotations=_read_only_annotations("List Ticket States"))
         @flat_params(ListParams)
         def zammad_list_ticket_states(params: ListParams) -> str:
-            """Get the ticket states visible to the current Zammad account.
+            """Get complete list of all available ticket states (cached).
 
             List all states instead of searching. State names work
             in zammad_create_ticket, zammad_update_ticket, and zammad_search_tickets.
@@ -3406,7 +3383,7 @@ class ZammadMCPServer:
                   uncached call; FastMCP returns a tool error with that text
 
             Note:
-                A shared credential caches the list until restart. Per-user OAuth loads the signed-in user's states.
+                Results are cached in memory for performance (cleared on server restart).
                 All states are returned in a single response (no pagination needed).
                 Use state 'name' field when creating/updating tickets, not ID.
                 Built-in state_type_id values are seeded and stable across
@@ -3427,7 +3404,7 @@ class ZammadMCPServer:
         @self.mcp.tool(annotations=_read_only_annotations("List Ticket Priorities"))
         @flat_params(ListParams)
         def zammad_list_ticket_priorities(params: ListParams) -> str:
-            """Get the ticket priorities visible to the current Zammad account.
+            """Get complete list of all available ticket priorities (cached).
 
             List all priorities instead of searching. Priority
             names work in zammad_create_ticket, zammad_update_ticket, and zammad_search_tickets.
@@ -3478,7 +3455,7 @@ class ZammadMCPServer:
                   uncached call; FastMCP returns a tool error with that text
 
             Note:
-                A shared credential caches the list until restart. Per-user OAuth loads the signed-in user's priorities.
+                Results are cached in memory for performance (cleared on server restart).
                 All priorities are returned in a single response (no pagination needed).
                 Use priority 'name' field when creating/updating tickets, not ID.
                 Priority names typically include numbers for sorting (e.g., "1 low", "2 normal", "3 high").
@@ -3814,8 +3791,7 @@ class ZammadMCPServer:
             Errors (auth, network, HTTP 5xx, ...) are raised as
             ZammadAPIError so the MCP client sees a real tool error.
 
-            Note:
-                Requires knowledge_base.reader or knowledge_base.editor permission.
+            Requires knowledge_base.reader or knowledge_base.editor permission.
             """
             client = self.get_client()
             kbs = client.list_knowledge_bases()
@@ -3839,9 +3815,8 @@ class ZammadMCPServer:
         def zammad_get_knowledge_base(params: GetKnowledgeBaseParams) -> str:
             """Get details of a specific knowledge base by ID.
 
-            Note:
-                Requires knowledge_base.reader or knowledge_base.editor permission.
-                Use ``zammad_list_knowledge_bases`` to discover available KB IDs.
+            Use ``zammad_list_knowledge_bases`` to discover available KB IDs.
+            Requires knowledge_base.reader or knowledge_base.editor permission.
             """
             client = self.get_client()
             kb = client.get_knowledge_base(params.kb_id)
@@ -3859,8 +3834,7 @@ class ZammadMCPServer:
         def zammad_get_kb_category(params: GetKBCategoryParams) -> str:
             """Get a knowledge base category by ID.
 
-            Note:
-                Requires knowledge_base.reader or knowledge_base.editor permission.
+            Requires knowledge_base.reader or knowledge_base.editor permission.
             """
             client = self.get_client()
             category = client.get_kb_category(params.kb_id, params.category_id)
@@ -4042,11 +4016,6 @@ async def health_check(request: Request) -> JSONResponse:  # noqa: ARG001
         JSONResponse with health status.
     """
     return JSONResponse({"status": "healthy", "transport": "http"})
-
-
-def _configure_logging() -> None:
-    """Configure logging from LOG_LEVEL environment variable."""
-    configure_logging()
 
 
 def main() -> None:

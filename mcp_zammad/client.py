@@ -5,12 +5,15 @@ import ipaddress
 import logging
 import os
 import re as _re
+import weakref
 from collections import deque
 from datetime import date, datetime
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote, urlparse
 
 import requests
+import zammad_py.api as _zammad_py_api
 from zammad_py import ZammadAPI
 from zammad_py.exceptions import ConfigException
 
@@ -26,6 +29,7 @@ logger = logging.getLogger(__name__)
 _HTTP_OK = 200
 _HTTP_MULTIPLE_CHOICES = 300
 _HTTP_NO_CONTENT = 204
+_HTTP_FORBIDDEN = 403
 _HTTP_NOT_FOUND = 404
 
 
@@ -50,9 +54,48 @@ class ZammadAPIError(Exception):
         super().__init__(f"HTTP {status_code} from Zammad: {body} (URL: {url})")
 
 
+def _api_body(response: Any, url: str) -> dict[str, Any] | list[Any] | None:
+    """Return the parsed JSON body of a 2xx Zammad response.
+
+    Args:
+        response: Response of a direct session call.
+        url: URL that the error reports.
+
+    Returns:
+        The decoded object or list, or None when the body is empty.
+
+    Raises:
+        ZammadAPIError: Non-2xx status, a body that is not JSON, or JSON that is neither an object nor a list.
+    """
+    if not _is_2xx(response.status_code):
+        try:
+            body = response.json()
+        except ValueError:
+            body = response.text
+        raise ZammadAPIError(response.status_code, url, body)
+    if response.status_code == _HTTP_NO_CONTENT or not response.content:
+        return None
+    try:
+        data = response.json()
+    except (TypeError, ValueError) as exc:
+        raise ZammadAPIError(response.status_code, url, response.text) from exc
+    if not isinstance(data, (dict, list)):
+        raise ZammadAPIError(response.status_code, url, f"Unexpected response shape: {type(data).__name__}")
+    return data
+
+
+# ZammadAPI.__init__ registers ``atexit.register(self.session.close)`` (its only use of
+# atexit). CPython's atexit table never shrinks, even on unregister, so with OAuth (one
+# client per request) every request would leave an entry behind for the life of the
+# process. ZammadClient closes the session through a weakref.finalize instead, so stub
+# out the registration for every ZammadAPI this process builds.
+setattr(_zammad_py_api, "atexit", SimpleNamespace(register=lambda func: func))  # noqa: B010
+
 # Direct session calls bypass zammad_py, which sets no timeout; bound them so a
 # stalled Zammad server cannot hang a tool call indefinitely.
 REQUEST_TIMEOUT_SECONDS = 30.0
+
+GROUPS_PAGE_SIZE = 100
 
 
 class ZammadClient:
@@ -68,7 +111,6 @@ class ZammadClient:
         *,
         insecure: bool | None = None,
         audit_logger: AuditLogger | None = None,
-        use_env_credentials: bool = True,
     ) -> None:
         """Initialize Zammad client with environment variables or provided credentials.
 
@@ -83,27 +125,27 @@ class ZammadClient:
 
         Pass audit_logger to receive security_validation events for URL checks.
 
-        Set use_env_credentials=False to use only the credentials passed in.
-        Per-user OAuth does this so a process-wide ZAMMAD_HTTP_TOKEN cannot
-        override the signed-in user's Zammad token.
+        An explicit oauth2_token (the per-request token of an OAuth-authenticated
+        user) suppresses the environment-derived static credentials. zammad_py
+        prefers an HTTP token over an OAuth2 token, so a leftover ZAMMAD_HTTP_TOKEN
+        would otherwise make every user act as the static account.
         """
         self._audit = audit_logger
         self.url = url or os.getenv("ZAMMAD_URL")
-        if use_env_credentials:
+
+        if oauth2_token:
+            self.username = username
+            self.password = password
+            self.http_token = http_token
+            self.oauth2_token: str | None = oauth2_token
+        else:
             self.username = username or os.getenv("ZAMMAD_USERNAME")
             # Try to read secrets from files first (Docker secrets pattern)
             self.password = password or self._read_secret_file("ZAMMAD_PASSWORD_FILE") or os.getenv("ZAMMAD_PASSWORD")
             self.http_token = (
                 http_token or self._read_secret_file("ZAMMAD_HTTP_TOKEN_FILE") or os.getenv("ZAMMAD_HTTP_TOKEN")
             )
-            self.oauth2_token = (
-                oauth2_token or self._read_secret_file("ZAMMAD_OAUTH2_TOKEN_FILE") or os.getenv("ZAMMAD_OAUTH2_TOKEN")
-            )
-        else:
-            self.username = username
-            self.password = password
-            self.http_token = http_token
-            self.oauth2_token = oauth2_token
+            self.oauth2_token = self._read_secret_file("ZAMMAD_OAUTH2_TOKEN_FILE") or os.getenv("ZAMMAD_OAUTH2_TOKEN")
         self.insecure = insecure if insecure is not None else ZammadClient._parse_bool_env("ZAMMAD_INSECURE")
         self.resilience = ResilienceConfig.from_env()
 
@@ -115,7 +157,7 @@ class ZammadClient:
 
         if not any([self.http_token, self.oauth2_token, (self.username and self.password)]):
             # Check if user mistakenly used ZAMMAD_TOKEN
-            if use_env_credentials and os.getenv("ZAMMAD_TOKEN"):
+            if os.getenv("ZAMMAD_TOKEN"):
                 raise ConfigException(
                     "Found ZAMMAD_TOKEN but this server expects ZAMMAD_HTTP_TOKEN. "
                     "Please rename your environment variable from ZAMMAD_TOKEN to ZAMMAD_HTTP_TOKEN."
@@ -149,9 +191,14 @@ class ZammadClient:
                 "TLS certificate verification is disabled (ZAMMAD_INSECURE=true). "
                 "urllib3 may emit InsecureRequestWarning on requests; fix or trust the server certificate when possible."
             )
+        # Replaces zammad-py's atexit cleanup (stubbed out above): close the session when
+        # this client is garbage-collected, or at exit if it is still alive.
+        raw_session = self.api.session
+        if raw_session is not None:
+            weakref.finalize(self, raw_session.close)
         # zammad-py routes every resource call through this session, so wrapping it once
         # gives rate limiting, retries, and circuit breaking to all API operations.
-        self.api.session = ResilientSession(self.api.session, self.resilience)
+        self.api.session = ResilientSession(raw_session, self.resilience)
 
     def _validate_url(self, url: str) -> None:
         """Validate URL format to prevent SSRF attacks."""
@@ -315,6 +362,20 @@ class ZammadClient:
         if not response.ok:
             raise requests.HTTPError(response.text)
         return dict(response.json())
+
+    def can_access_ticket(self, ticket_id: int) -> bool:
+        """Return whether the authenticated user may read the ticket.
+
+        Zammad answers 403 for tickets outside the user's permissions and 404
+        for deleted ones; both mean "no access". Other failures raise
+        :class:`ZammadAPIError` rather than silently hiding the ticket.
+        """
+        response = self.api.session.get(f"{self.api.url}tickets/{ticket_id}", timeout=REQUEST_TIMEOUT_SECONDS)
+        if response.ok:
+            return True
+        if response.status_code in (_HTTP_FORBIDDEN, _HTTP_NOT_FOUND):
+            return False
+        raise ZammadAPIError(response.status_code, response.url, response.text)
 
     def get_ticket(
         self, ticket_id: int, include_articles: bool = True, article_limit: int = 10, article_offset: int = 0
@@ -567,9 +628,21 @@ class ZammadClient:
         return list(result)
 
     def get_groups(self) -> list[dict[str, Any]]:
-        """Get all groups."""
-        result = self.api.group.all()
-        return list(result)
+        """Get every group, walking all pages.
+
+        zammad_py returns 10 items per page by default, so one request misses the rest.
+
+        Returns:
+            Every group the token may read; an empty list when there is none.
+        """
+        groups: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            batch = list(self.api.group.all(filters={"page": page, "per_page": GROUPS_PAGE_SIZE}))
+            groups.extend(batch)
+            if len(batch) < GROUPS_PAGE_SIZE:
+                return groups
+            page += 1
 
     def get_ticket_states(self) -> list[dict[str, Any]]:
         """Get all ticket states."""
@@ -654,46 +727,31 @@ class ZammadClient:
         path = "/".join(str(p) for p in parts)
         return f"{self.api.url}knowledge_bases/{path}"
 
-    def _kb_raise_or_return(self, response: Any) -> dict[str, Any] | list[Any]:
-        """Raise ZammadAPIError on HTTP error, otherwise return the parsed JSON body.
+    def _kb_object(self, response: Any, what: str) -> dict[str, Any]:
+        """Return the JSON object of a knowledge-base response.
 
-        Empty, malformed, or unexpected bodies on KB endpoints are also raised
-        as ZammadAPIError so API failures never leak untyped exceptions.
+        Args:
+            response: Response of a knowledge-base session call.
+            what: Name of the expected payload, used in the error message.
+
+        Returns:
+            The decoded JSON object.
+
+        Raises:
+            ZammadAPIError: HTTP error, empty or unparsable body, or a body that is not a JSON object.
         """
-        if not _is_2xx(response.status_code):
-            try:
-                body = response.json()
-            except ValueError:
-                body = response.text
-            raise ZammadAPIError(response.status_code, response.url, body)
-        if response.status_code == _HTTP_NO_CONTENT or not response.content:
-            raise ZammadAPIError(
-                response.status_code,
-                response.url,
-                "Empty response body from KB endpoint",
-            )
-        try:
-            data = response.json()
-        except (TypeError, ValueError) as exc:
-            raise ZammadAPIError(response.status_code, response.url, response.text) from exc
-        if isinstance(data, (dict, list)):
-            return data
-        raise ZammadAPIError(
-            response.status_code,
-            response.url,
-            f"Unexpected KB response shape: {type(data).__name__}",
-        )
+        payload = _api_body(response, response.url)
+        if payload is None:
+            raise ZammadAPIError(response.status_code, response.url, "Empty response body from KB endpoint")
+        if not isinstance(payload, dict):
+            shape = f"Unexpected {what} response shape: {type(payload).__name__}"
+            raise ZammadAPIError(response.status_code, response.url, shape)
+        return payload
 
     def list_knowledge_bases(self) -> list[dict[str, Any]]:
         """List all knowledge bases from Zammad's permission-filtered bootstrap payload."""
-        response = self.api.session.post(self.api.url + "knowledge_bases/init")
-        payload = self._kb_raise_or_return(response)
-        if not isinstance(payload, dict):
-            raise ZammadAPIError(
-                response.status_code,
-                response.url,
-                f"Unexpected knowledge_bases init response shape: {type(payload).__name__}",
-            )
+        response = self.api.session.post(self.api.url + "knowledge_bases/init", timeout=REQUEST_TIMEOUT_SECONDS)
+        payload = self._kb_object(response, "knowledge_bases init")
         assets = payload.get("assets", {})
         if not isinstance(assets, dict):
             raise ZammadAPIError(
@@ -721,27 +779,13 @@ class ZammadClient:
 
     def get_knowledge_base(self, kb_id: int) -> dict[str, Any]:
         """Get a single knowledge base by ID."""
-        response = self.api.session.get(self._kb_url(kb_id))
-        result = self._kb_raise_or_return(response)
-        if not isinstance(result, dict):
-            raise ZammadAPIError(
-                response.status_code,
-                response.url,
-                f"Unexpected knowledge_base response shape: {type(result).__name__}",
-            )
-        return result
+        response = self.api.session.get(self._kb_url(kb_id), timeout=REQUEST_TIMEOUT_SECONDS)
+        return self._kb_object(response, "knowledge_base")
 
     def get_kb_category(self, kb_id: int, category_id: int) -> dict[str, Any]:
         """Get a single KB category."""
-        response = self.api.session.get(self._kb_url(kb_id, "categories", category_id))
-        result = self._kb_raise_or_return(response)
-        if not isinstance(result, dict):
-            raise ZammadAPIError(
-                response.status_code,
-                response.url,
-                f"Unexpected kb_category response shape: {type(result).__name__}",
-            )
-        return result
+        response = self.api.session.get(self._kb_url(kb_id, "categories", category_id), timeout=REQUEST_TIMEOUT_SECONDS)
+        return self._kb_object(response, "kb_category")
 
     def get_kb_answer(self, kb_id: int, answer_id: int) -> dict[str, Any]:
         """
@@ -751,24 +795,17 @@ class ZammadClient:
         so KnowledgeBaseAnswerTranslationContent (body) is included.
         """
         url = self._kb_url(kb_id, "answers", answer_id)
-        response = self.api.session.get(url)
-        payload = self._kb_raise_or_return(response)
-        if not isinstance(payload, dict):
-            raise ZammadAPIError(
-                response.status_code,
-                response.url,
-                f"Unexpected kb_answer response shape: {type(payload).__name__}",
-            )
+        response = self.api.session.get(url, timeout=REQUEST_TIMEOUT_SECONDS)
+        payload = self._kb_object(response, "kb_answer")
         assets = payload.get("assets") or {}
         answer_entry = (assets.get("KnowledgeBaseAnswer") or {}).get(str(answer_id)) or {}
         translation_ids: list[int] = answer_entry.get("translation_ids") or []
-        if translation_ids:
-            translation_id = translation_ids[0]
-            response2 = self.api.session.get(url, params={"include_contents": translation_id})
-            data = self._kb_raise_or_return(response2)
-            if isinstance(data, dict):
-                return data
-        return payload
+        if not translation_ids:
+            return payload
+        response2 = self.api.session.get(
+            url, params={"include_contents": translation_ids[0]}, timeout=REQUEST_TIMEOUT_SECONDS
+        )
+        return self._kb_object(response2, "kb_answer")
 
     # --- KB extraction helpers (operate on compound payloads) ---
 

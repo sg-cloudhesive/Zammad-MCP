@@ -561,7 +561,7 @@ Repository-specific guidance for `basher83/Zammad-MCP`. This layer supplements t
 
 - This project is an unofficial FastMCP server for the Zammad ticket API.
 - The installed command is `mcp-zammad`, backed by `mcp_zammad.__main__:main`.
-- `mcp_zammad/server.py` owns FastMCP registration and server lifecycle; `client.py` wraps Zammad API access; `models.py` holds Pydantic request and response models; `config.py` validates transport configuration.
+- `mcp_zammad/server.py` owns FastMCP registration and server lifecycle; `client.py` wraps Zammad API access; `models.py` holds Pydantic request and response models; `config.py` validates transport configuration (`TransportConfig`); `auth_config.py` builds the optional OAuth provider (`AuthConfig`, `OAuthProxy`).
 - External systems are Zammad HTTP, environment and secret-file configuration, and MCP transports. Unit tests must use controlled doubles rather than real Zammad credentials or network access. HTTP integration tests use a fake Zammad server and a subprocess boundary.
 
 ## Tooling and validation
@@ -575,7 +575,7 @@ Repository-specific guidance for `basher83/Zammad-MCP`. This layer supplements t
 
 ## Version pins and gates
 
-`pyproject.toml` declares Python `>=3.10,<3.14`. `mise.toml` is the source of truth for every tool version, and `mise.lock` records their checksums and download URLs. The `validate` and security-scan jobs install Python and uv from `mise.toml` with `jdx/mise-action`, which adds `--locked` because `mise.lock` exists. The `[env]` entry `UV_PYTHON` points uv at the Python that mise installs. Do not add a `.python-version` file. It is a second copy of the Python pin that uv reads whenever `UV_PYTHON` is unset, for example outside a mise shell. With it, `uv run` in every matrix leg once replaced the leg's interpreter with the pinned 3.13 (#387). The `tests` job installs only uv through mise, does not export the mise environment, and sets `UV_PYTHON` to its matrix version, so the legs test Python 3.10 to 3.13. A step in each leg fails when the leg runs a different interpreter. The `uv-pre-commit` hook is the only other copy of a pin. `scripts/check-pins.sh` enforces these rules. It runs as the `version-pins` pre-commit hook and in `scripts/validate.sh`, and `tests/test_pins_gate.py` covers each rule. Each failure states what is wrong, why the rule exists and what to do instead. Fix the change it reports. Do not weaken the check, its tests or the hook to get a commit through; a rule change needs the maintainer's approval. Renovate groups the uv pins so that one PR updates both. The check compares the version in the `uv-pre-commit` comment, not the commit SHA, so keep the comment accurate when you change the SHA. After you change a version in `mise.toml`, run `mise lock` and commit `mise.lock`. Coverage uses one 86% floor in `pyproject.toml`. `mise run markdown-lint` and pre-commit both run Rumdl with `.rumdl.toml`.
+`pyproject.toml` declares Python `>=3.11,<3.14`. `mise.toml` is the source of truth for every tool version, and `mise.lock` records their checksums and download URLs. The `validate` and Bandit jobs install Python and uv from `mise.toml` with `jdx/mise-action`, which adds `--locked` because `mise.lock` exists. The `[env]` entry `UV_PYTHON` points uv at the Python that mise installs. Do not add a `.python-version` file. It is a second copy of the Python pin that uv reads whenever `UV_PYTHON` is unset, for example outside a mise shell. With it, `uv run` in every matrix leg once replaced the leg's interpreter with the pinned 3.13 (#387). The `tests` job installs only uv through mise, does not export the mise environment, and sets `UV_PYTHON` to its matrix version, so the legs test Python 3.11 to 3.13. A step in each leg fails when the leg runs a different interpreter. The `uv-pre-commit` hook is the only other copy of a pin. `scripts/check-pins.sh` enforces these rules. It runs as the `version-pins` pre-commit hook and in `scripts/validate.sh`, and `tests/test_pins_gate.py` covers each rule. Each failure states what is wrong, why the rule exists and what to do instead. Fix the change it reports. Do not weaken the check, its tests or the hook to get a commit through; a rule change needs the maintainer's approval. Renovate groups the uv pins so that one PR updates both. The check compares the version in the `uv-pre-commit` comment, not the commit SHA, so keep the comment accurate when you change the SHA. After you change a version in `mise.toml`, run `mise lock` and commit `mise.lock`. Coverage uses one 86% floor in `pyproject.toml`. `mise run markdown-lint` and pre-commit both run Rumdl with `.rumdl.toml`.
 
 ## Git
 
@@ -586,7 +586,7 @@ Repository-specific guidance for `basher83/Zammad-MCP`. This layer supplements t
 ## FastMCP contract
 
 - Import `FastMCP` from `fastmcp`, not `mcp.server.fastmcp`.
-- Supported transports are `stdio` and `http`. Stdio is the default. HTTP requires `MCP_PORT`; `MCP_HOST` defaults to `127.0.0.1`.
+- Supported transports are `stdio` and `http`. Stdio is the default. HTTP requires `MCP_PORT`; `MCP_HOST` defaults to `127.0.0.1`; `MCP_SSL_CERTFILE`/`MCP_SSL_KEYFILE` enable HTTPS.
 - Pass HTTP host and port to `mcp.run(transport="http", host=..., port=...)`; do not pass them to `FastMCP()`.
 - Keep tool annotations accurate: distinguish read-only, write, idempotent-write, and destructive operations.
 - MCP clients see only the first docstring paragraphs of a tool, up to its `Args:` or `Parameters:` section. FastMCP drops the rest. Without a parameter section, clients see the whole docstring. Put what an agent needs there: when to use the tool, what to use instead, and requirements or errors. `tests/test_tool_descriptions.py` checks this text through the MCP boundary.
@@ -596,6 +596,7 @@ Repository-specific guidance for `basher83/Zammad-MCP`. This layer supplements t
 
 - `ZAMMAD_URL` is required and must include the API path expected by the client.
 - Authentication supports HTTP token, OAuth2 token, or username/password. Secret-file variants are supported for token and password inputs; see `.env.example` and `mcp_zammad/client.py`.
+- Inbound OAuth (HTTP transport only) proxies to Zammad's built-in Doorkeeper provider when `MCP_AUTH_CLIENT_ID`, `MCP_AUTH_CLIENT_SECRET`, and `MCP_AUTH_BASE_URL` are set. `get_client()` then builds a per-request `ZammadClient` from the authenticated user's bearer token, and static Zammad credentials are not required.
 - TLS verification is enabled by default. `ZAMMAD_INSECURE` is an explicit escape hatch for trusted self-signed environments and must not become a silent default.
 - Preserve URL validation, base64 validation, filename path/null-byte stripping, and HTML escaping on the model fields that currently apply it. Do not describe these as comprehensive SSRF or XSS prevention without stronger evidence.
 - Never place real Zammad credentials in tests, fixtures, logs, examples, or committed environment files.
