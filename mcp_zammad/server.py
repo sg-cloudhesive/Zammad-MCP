@@ -26,8 +26,9 @@ from starlette.responses import JSONResponse
 
 from .audit import AuditConfig, AuditLogger, error_details
 from .audit_middleware import AuditMiddleware
+from .auth_config import AuthConfig
 from .client import ZammadClient
-from .config import AuthConfig, TransportType
+from .config import TransportType
 from .events import EventStore, ListEventsParams, ListEventsResult, WebhookEvent
 from .logging_config import configure_logging
 from .models import (

@@ -615,7 +615,7 @@ Report via [GitHub Security Advisories](https://github.com/basher83/Zammad-MCP/s
 - ✅ **HTML Sanitization**: Sanitizes selected HTML-bearing fields ([models.py](mcp_zammad/models.py))
 - ✅ **Upstream Authentication**: Supports API tokens, OAuth2, and username/password for Zammad ([client.py](mcp_zammad/client.py))
 - ✅ **Audit Logging**: Opt-in JSON Lines records for tool calls, connection outcomes, and URL checks with secret redaction ([audit.py](mcp_zammad/audit.py))
-- ✅ **OAuth Authentication**: Per-user inbound authentication via Zammad's Doorkeeper OAuth2 provider ([config.py](mcp_zammad/config.py))
+- ✅ **OAuth Authentication**: Per-user inbound authentication via Zammad's Doorkeeper OAuth2 provider ([auth_config.py](mcp_zammad/auth_config.py))
 - ✅ **Dependency Scanning**: CI runs pip-audit; Dependabot security alerts are enabled separately in GitHub
 - ✅ **Security Testing**: CI runs Bandit and pip-audit ([security-scan.yml](.github/workflows/security-scan.yml))
 

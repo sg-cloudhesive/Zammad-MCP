@@ -1851,7 +1851,7 @@ def test_auth_settings_ignored_on_stdio_transport(monkeypatch, caplog):
     monkeypatch.setenv("MCP_AUTH_BASE_URL", "https://localhost:8000")
     monkeypatch.delenv("MCP_TRANSPORT", raising=False)
 
-    with patch("mcp_zammad.config.OAuthProxy") as mock_proxy, caplog.at_level(logging.WARNING):
+    with patch("mcp_zammad.auth_config.OAuthProxy") as mock_proxy, caplog.at_level(logging.WARNING):
         server = ZammadMCPServer()
 
     assert not server.auth_config.enabled
@@ -1868,7 +1868,7 @@ async def test_initialize_auth_enabled_skips_static_client(monkeypatch):
     monkeypatch.setenv("MCP_AUTH_CLIENT_SECRET", "test-secret")
     monkeypatch.setenv("MCP_AUTH_BASE_URL", "http://localhost:8000")
 
-    with patch("mcp_zammad.config.OAuthProxy"):
+    with patch("mcp_zammad.auth_config.OAuthProxy"):
         server = ZammadMCPServer()
         await server.initialize()
 

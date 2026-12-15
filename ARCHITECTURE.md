@@ -135,6 +135,7 @@ One row per module in `mcp_zammad/`. Each responsibility is the first line of th
 | `__main__.py` | Entry point for the Zammad MCP server |
 | `audit.py` | Opt-in JSON Lines audit logging for security-relevant MCP operations |
 | `audit_middleware.py` | FastMCP middleware that audits every tool invocation |
+| `auth_config.py` | Optional inbound OAuth that proxies sign-in to Zammad's Doorkeeper provider |
 | `client.py` | Zammad API client wrapper for the MCP server |
 | `config.py` | Configuration for MCP server transport |
 | `docstring_templates.py` | Helper functions for generating MCP tool docstrings per best practices |
@@ -189,7 +190,7 @@ MCP_AUTH_BASE_URL=https://localhost:8000        # This MCP server's URL
 # OAuth endpoints (/oauth/authorize, /oauth/token) derived from ZAMMAD_URL
 ```
 
-Configuration is handled by `AuthConfig` in `config.py`, which creates an
+Configuration is handled by `AuthConfig` in `auth_config.py`, which creates an
 `OAuthProxy` pointing at Zammad's endpoints and passes it to `FastMCP(auth=...)`.
 
 ### Mode 2: Static Credentials (single-user / service account)

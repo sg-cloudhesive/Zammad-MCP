@@ -561,7 +561,7 @@ Repository-specific guidance for `basher83/Zammad-MCP`. This layer supplements t
 
 - This project is an unofficial FastMCP server for the Zammad ticket API.
 - The installed command is `mcp-zammad`, backed by `mcp_zammad.__main__:main`.
-- `mcp_zammad/server.py` owns FastMCP registration and server lifecycle; `client.py` wraps Zammad API access; `models.py` holds Pydantic request and response models; `config.py` validates transport configuration and builds the optional OAuth provider (`TransportConfig`, `AuthConfig`, `OAuthProxy`).
+- `mcp_zammad/server.py` owns FastMCP registration and server lifecycle; `client.py` wraps Zammad API access; `models.py` holds Pydantic request and response models; `config.py` validates transport configuration (`TransportConfig`); `auth_config.py` builds the optional OAuth provider (`AuthConfig`, `OAuthProxy`).
 - External systems are Zammad HTTP, environment and secret-file configuration, and MCP transports. Unit tests must use controlled doubles rather than real Zammad credentials or network access. HTTP integration tests use a fake Zammad server and a subprocess boundary.
 
 ## Tooling and validation
