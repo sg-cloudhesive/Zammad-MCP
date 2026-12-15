@@ -8,6 +8,7 @@ from pydantic import ValidationError
 
 from mcp_zammad.client import ZammadClient
 from mcp_zammad.models import (
+    TICKET_CREATE_RESERVED_KEYS,
     GetTicketParams,
     ResponseFormat,
     TicketCreate,
@@ -162,6 +163,22 @@ def test_create_params_omit_custom_fields_when_not_provided():
 def test_create_params_reject_custom_fields_colliding_with_built_in_keys(key):
     with pytest.raises(ValidationError, match=key):
         TicketCreate(title="t", group="g", customer="c", article_body="b", custom_fields={key: "value"})
+
+
+def test_reserved_keys_cover_every_named_create_field():
+    assert set(TicketCreate.model_fields) - {"custom_fields"} <= TICKET_CREATE_RESERVED_KEYS
+
+
+@pytest.mark.parametrize("key", sorted(TICKET_CREATE_RESERVED_KEYS))
+def test_client_and_model_reject_the_same_reserved_keys(key):
+    with pytest.raises(ValidationError, match=key):
+        TicketCreate(title="t", group="g", customer="c", article_body="b", custom_fields={key: "value"})
+
+    with patch("mcp_zammad.client.ZammadAPI") as mock_api:
+        client = ZammadClient(url="https://test.zammad.com/api/v1", http_token="test-token")
+        with pytest.raises(ValueError, match=key):
+            client.create_ticket(title="t", group="g", customer="c", article_body="b", custom_fields={key: "value"})
+        mock_api.return_value.ticket.create.assert_not_called()
 
 
 def test_create_params_reject_empty_custom_field_name():

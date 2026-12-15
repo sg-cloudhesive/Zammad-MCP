@@ -21,6 +21,7 @@ from mcp_zammad.resilience import ResilientSession
 from mcp_zammad.resilience_config import ResilienceConfig
 
 from .audit import AuditLogger
+from .models import TICKET_CREATE_RESERVED_KEYS
 
 logger = logging.getLogger(__name__)
 
@@ -425,11 +426,11 @@ class ZammadClient:
                 attribute that Zammad Admin marks mandatory on create.
 
         Raises:
-            ValueError: If a custom field shadows a built-in key.
+            ValueError: If a custom field name is in TICKET_CREATE_RESERVED_KEYS (a built-in key,
+                the nested article payload, or an association id alias such as customer_id).
         """
-        built_in_keys = {"title", "group", "customer", "state", "priority", "article"}
         for name in custom_fields or {}:
-            if name in built_in_keys:
+            if name in TICKET_CREATE_RESERVED_KEYS:
                 raise ValueError(f"custom_fields key '{name}' is a built-in field; pass it as a named argument")
         ticket_data = {
             "title": title,
