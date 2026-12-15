@@ -273,6 +273,8 @@ MCP_AUTH_BASE_URL=https://localhost:8000
 ```
 
 See [With Claude Desktop (HTTP + OAuth)](#with-claude-desktop-http--oauth) for Claude Desktop client configuration.
+For Claude.ai custom connectors, Claude Code and other remote harnesses, see
+[OAuth for remote harnesses](docs/deployment/oauth-harnesses.md).
 
 ### Transport Configuration (Optional)
 

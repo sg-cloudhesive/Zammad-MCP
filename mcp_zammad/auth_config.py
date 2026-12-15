@@ -159,6 +159,9 @@ class AuthConfig:
             # request OIDC scopes (email, profile, openid) that Zammad
             # would reject.
             valid_scopes=ZAMMAD_OAUTH_SCOPES,
+            # Claude.ai identifies itself with a Client ID Metadata Document (an
+            # https client_id URL) instead of dynamic client registration.
+            enable_cimd=True,
         )
         logger.info("Configured OAuth proxy → %s", authorize_url)
         return auth_provider

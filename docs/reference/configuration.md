@@ -38,6 +38,8 @@ The server fails at startup with a message that names the problem when:
 
 `ZAMMAD_*` credentials authenticate the server to Zammad.
 They do not authenticate MCP clients that connect to the server.
+The exception is per-user OAuth, which is off unless the `MCP_AUTH_*` variables are set.
+See [Per-user OAuth](#per-user-oauth-optional).
 
 ## Logging
 
@@ -52,10 +54,31 @@ They do not authenticate MCP clients that connect to the server.
 | `MCP_TRANSPORT` | `stdio` | `stdio` or `http`. The value is case-insensitive. Any other value fails at startup |
 | `MCP_HOST` | `127.0.0.1` | Host address for the HTTP transport. Ignored for stdio |
 | `MCP_PORT` | - | Port for the HTTP transport. Required when `MCP_TRANSPORT=http`. Must be an integer from 1 to 65535 |
+| `MCP_SSL_CERTFILE` | - | Path to a TLS certificate. Serves HTTPS when set with `MCP_SSL_KEYFILE`. Setting only one of the two, or a path that is not a readable file, fails at startup |
+| `MCP_SSL_KEYFILE` | - | Path to the private key for `MCP_SSL_CERTFILE` |
 
-The server does not implement inbound MCP client authentication.
+Without OAuth, the server does not authenticate MCP clients.
 Bind to `0.0.0.0` only behind an authenticated TLS proxy or inside a network restricted to trusted clients.
 See the [HTTP transport guide](../deployment/http-transport.md) for deployment steps.
+
+## Per-user OAuth (optional)
+
+OAuth is a second way to run the server, for remote MCP harnesses such as Claude.ai.
+It is not the default. Leave the `MCP_AUTH_*` variables unset to keep the static credential path above.
+
+When it is on, each person signs in through Zammad's own OAuth provider. Tool calls use that person's Zammad access token, so Zammad enforces that person's roles and groups. Static `ZAMMAD_HTTP_TOKEN`, `ZAMMAD_OAUTH2_TOKEN`, and username/password values are not used for those calls, and are not required at startup.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MCP_AUTH_CLIENT_ID` | - | Client id (`uid`) of the OAuth application created in Zammad |
+| `MCP_AUTH_CLIENT_SECRET` | - | Client secret of that Zammad application |
+| `MCP_AUTH_BASE_URL` | - | Public origin of this server, for example `https://mcp.example.com`. The harness connector URL is `{MCP_AUTH_BASE_URL}/mcp` |
+
+OAuth turns on when any of the three is set, and then all three are required, along with `ZAMMAD_URL`.
+It needs `MCP_TRANSPORT=http`. On stdio the variables are ignored with a warning.
+The Zammad application's callback URL is `{MCP_AUTH_BASE_URL}/auth/callback`, and it must allow the scope `full`.
+Setup for Claude.ai and the same class of harness is in
+[OAuth for remote harnesses](../deployment/oauth-harnesses.md).
 
 ## Webhook events (HTTP transport only)
 
