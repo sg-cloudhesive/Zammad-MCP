@@ -63,7 +63,7 @@ class TransportConfig:
     Attributes:
         transport: Transport type (stdio or http)
         host: Host address for HTTP transport (default: 127.0.0.1)
-        port: Port number for HTTP transport (default: 8000)
+        port: Port number for HTTP transport (required for HTTP)
         ssl_certfile: Path to SSL certificate file (enables HTTPS)
         ssl_keyfile: Path to SSL private key file (required with ssl_certfile)
     """
@@ -81,7 +81,7 @@ class TransportConfig:
         Environment Variables:
             MCP_TRANSPORT: Transport type (stdio or http, default: stdio)
             MCP_HOST: Host address for HTTP (default: 127.0.0.1)
-            MCP_PORT: Port number for HTTP (default: 8000)
+            MCP_PORT: Port number for HTTP (required if transport=http)
             MCP_SSL_CERTFILE: Path to SSL certificate (enables HTTPS)
             MCP_SSL_KEYFILE: Path to SSL private key
 
@@ -124,9 +124,8 @@ class TransportConfig:
             ValueError: If configuration is invalid
         """
         if self.transport == TransportType.HTTP:
-            # Default port to 8000 for HTTP if not specified
             if self.port is None:
-                self.port = 8000
+                raise ValueError("HTTP transport requires MCP_PORT environment variable")
 
             # Validate port range
             if not (MIN_PORT <= self.port <= MAX_PORT):

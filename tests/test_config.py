@@ -60,14 +60,14 @@ def test_transport_config_invalid_transport(monkeypatch) -> None:
         TransportConfig.from_env()
 
 
-def test_transport_config_http_defaults_port(monkeypatch) -> None:
-    """Test HTTP transport defaults port to 8000."""
+def test_transport_config_http_requires_port(monkeypatch) -> None:
+    """Test HTTP transport requires port."""
     monkeypatch.setenv("MCP_TRANSPORT", "http")
     monkeypatch.delenv("MCP_PORT", raising=False)
 
     config = TransportConfig.from_env()
-    config.validate()
-    assert config.port == 8000
+    with pytest.raises(ValueError, match="HTTP transport requires MCP_PORT"):
+        config.validate()
 
 
 def test_transport_config_http_defaults_host() -> None:
@@ -102,6 +102,7 @@ def test_transport_config_ssl_files_must_be_paired(tmp_path, certfile, keyfile) 
     """Setting only one of the SSL files must fail instead of silently serving plain HTTP."""
     config = TransportConfig(
         transport=TransportType.HTTP,
+        port=8000,
         ssl_certfile=str(tmp_path / certfile) if certfile else None,
         ssl_keyfile=str(tmp_path / keyfile) if keyfile else None,
     )
@@ -115,6 +116,7 @@ def test_transport_config_ssl_file_missing(tmp_path) -> None:
     cert.write_text("cert")
     config = TransportConfig(
         transport=TransportType.HTTP,
+        port=8000,
         ssl_certfile=str(cert),
         ssl_keyfile=str(tmp_path / "missing.pem"),
     )
@@ -127,7 +129,7 @@ def test_transport_config_ssl_files_valid(tmp_path) -> None:
     cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
     cert.write_text("cert")
     key.write_text("key")
-    config = TransportConfig(transport=TransportType.HTTP, ssl_certfile=str(cert), ssl_keyfile=str(key))
+    config = TransportConfig(transport=TransportType.HTTP, port=8000, ssl_certfile=str(cert), ssl_keyfile=str(key))
     config.validate()
     assert config.get_uvicorn_config() == {"ssl_certfile": str(cert), "ssl_keyfile": str(key)}
 

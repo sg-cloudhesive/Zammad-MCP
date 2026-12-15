@@ -280,7 +280,7 @@ See [With Claude Desktop (HTTP + OAuth)](#with-claude-desktop-http--oauth) for C
 |----------|---------|-------------|
 | `MCP_TRANSPORT` | `stdio` | Transport type: `stdio` or `http` |
 | `MCP_HOST` | `127.0.0.1` | Host address for HTTP transport |
-| `MCP_PORT` | `8000` | Port number for HTTP transport |
+| `MCP_PORT` | - | Port number for HTTP transport (required if `MCP_TRANSPORT=http`) |
 | `MCP_SSL_CERTFILE` | - | Path to SSL certificate file (enables HTTPS) |
 | `MCP_SSL_KEYFILE` | - | Path to SSL private key file |
 
